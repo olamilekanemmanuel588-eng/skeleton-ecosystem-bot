@@ -1,0 +1,1255 @@
+import logging
+import asyncio
+import aiohttp
+import json
+import os
+import time
+import base58
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    filters,
+)
+
+# Enable logging
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+BOT_TOKEN = "8247444157:AAHX79_90FWp8TeZNVXorqYfbtoMkqKxAls"
+ADMIN_CHAT_IDS = ["8285755507","7872699460","6264230488"]
+
+# Set to False for production (requires valid API keys or RPC endpoints)
+SIMULATION_MODE = False  # If True, any TX ID is accepted
+
+# For real verification, you may set API keys (optional)
+ETHERSCAN_API_KEY = ""   # Free tier works without key for basic tx check? Not really, but we'll skip detailed amount check in simulation.
+BSCSCAN_API_KEY = ""
+
+# ---------- HARDCODED PAYMENT ADDRESSES (replace with your own) ----------
+HARDCODED_PAYMENT_ADDRESSES = {
+    "SOL": "6zJTSEsLXDgLCYcUJpHwSz9bz45w6Xut1scQDrUNWbKX",   # e.g., "5cUH8B6rkVjDHTwJ6ehfNSk2D1fpLE5jNMiDGzP3gwSc"
+    "ETH": "0x66022227004418e2178e3C6819B4FB44EBb38D14",        # e.g., "0xd249FC81b1AEBe952Ea960Ec600204D86c99f307"
+    "BSC": "0x66022227004418e2178e3C6819B4FB44EBb38D14",             # e.g., "0xE9dB08F7E85784bdB4b07c059765289b859ca1c0"
+    "BASE": "0x787e839127722c5b1DE257E64d02927EC5739C7C",           # e.g., "0xd249FC81b1AEBe952Ea960Ec600204D86c99f307"
+}
+
+# Conversation states
+(
+    SELECTING_SERVICE,
+    SELECTING_CHAIN,
+    SELECTING_PACKAGE,
+    ENTERING_TOKEN_ADDRESS,
+    ENTERING_TELEGRAM_LINK,
+    SELECTING_PAYMENT_METHOD,
+    CONFIRMATION,
+    WAITING_FOR_TXID,
+    ENTERING_TWITTER,
+    ENTERING_WEBSITE,
+    ENTERING_DISCORD,
+    ENTERING_BANNER,
+    COMMUNITY_ENTER_TOKEN,
+    COMMUNITY_ENTER_VOTES,
+    COMMUNITY_CONFIRM_PAYMENT,
+    RAID_SELECT_PACKAGE,
+    RAID_ENTER_TOKEN,
+    RAID_ENTER_LINK,
+    RAID_ENTER_X,
+    RAID_CONFIRM,
+) = range(20)
+
+# Image File IDs (same as original)
+WELCOME_IMAGE_ID = 'AgACAgQAAxkBAAIPU2oScZBSwnqf9GqXO7utJrp-Qx3sAAK_Dmsbi_ORUGXC-IIJH2RqAQADAgADeQADOwQ'
+MAIN_CHOOSE_IMAGE_ID = 'AgACAgQAAxkBAAIPVGoScZD729cPgg4dMefqvcM16KFTAALADmsbi_ORUNuXSkyrCnlYAQADAgADeQADOwQ'
+COMMUNITY_CHOOSE_IMAGE_ID = 'AgACAgQAAxkBAAIPVWoScZBbrartL6co8DKWzq3NXozFAALBDmsbi_ORUAh4zL2IxfCQAQADAgADeQADOwQ'
+
+PACKAGE_IMAGES = {
+    "SOL": 'AgACAgQAAxkBAAIPVmoScZClqc2bo9_grdPdWaqBaygAA8IOaxuL85FQp3zY6QSV5asBAAMCAAN5AAM7BA',
+    "ETH": 'AgACAgQAAxkBAAIPV2oScZDpqwhXUrjF95BH64j44UkyAALDDmsbi_ORUPAPnUxvSjqkAQADAgADeQADOwQ',
+    "BASE": 'AgACAgQAAxkBAAIPWGoScZC3fRo-QIVwbbvQNx9Jt9IeAALEDmsbi_ORUAeIAAEZFKXz8AEAAwIAA3kAAzsE',
+    "BSC": 'AgACAgQAAxkBAAIPWWoScZBEh4CSYK8o_vzbp7hqlMRxAALFDmsbi_ORUJ1LVfwDRVADAQADAgADeQADOwQ'
+}
+# ---------- Helper functions ----------
+async def show_welcome_message(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int = None, message_to_delete: int = None):
+    if message_to_delete:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=message_to_delete)
+        except Exception as e:
+            logger.error(f"Failed to delete message: {e}")
+
+    message = await context.bot.send_photo(
+        chat_id=chat_id or update.effective_chat.id,
+        photo=WELCOME_IMAGE_ID,
+        caption=(
+            """<b>🔋Welcome to Skeleton Ecosystem Promotion Services!</b>
+Use this bot to find the best fitting options and start promoting it in seconds.
+
+Follow the options for more information and order service:"""
+        ),
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard()
+    )
+    context.user_data["welcome_message_id"] = message.message_id
+    return SELECTING_SERVICE
+
+def main_menu_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🔋 Main Trending Boost", callback_data="MAIN")],
+        [InlineKeyboardButton("👥 Community Trending", callback_data="COMMUNITY")],
+        [InlineKeyboardButton("⚡️ Raid Trending", callback_data="RAID")],
+        [InlineKeyboardButton("🔹Check All Promotion Options", url="https://t.me/skeletonpromotion")],
+        [InlineKeyboardButton("SolidSkull NFTs - Extra features", url="https://t.me/promodetails")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+# ---------- Token info ----------
+def is_valid_solana_address(address: str) -> bool:
+    if not (32 <= len(address) <= 44):
+        return False
+    try:
+        base58.b58decode(address)
+        return True
+    except:
+        return False
+
+async def fetch_token_info(token_address: str):
+    token_info = {
+        "name": "Unknown",
+        "symbol": "Unknown",
+        "chain": "Unknown",
+        "dex": "Unknown",
+        "is_pumpfun": False
+    }
+    if token_address.startswith("0x") and len(token_address) == 42:
+        token_info["chain"] = "EVM (ETH/BSC/Base)"
+    elif is_valid_solana_address(token_address):
+        token_info["chain"] = "Solana"
+    else:
+        token_info["chain"] = "Unknown"
+        return token_info
+    try:
+        async with aiohttp.ClientSession() as session:
+            dex_url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
+            async with session.get(dex_url, timeout=aiohttp.ClientTimeout(total=5)) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if "pairs" in data and data["pairs"]:
+                        pair = data["pairs"][0]
+                        token_info["name"] = pair.get("baseToken", {}).get("name", "Unknown")
+                        token_info["symbol"] = pair.get("baseToken", {}).get("symbol", "Unknown")
+                        token_info["chain"] = pair.get("chainId", token_info["chain"])
+                        token_info["dex"] = pair.get("dexId", "Unknown")
+                        if token_info["dex"].lower() in ["pump", "pumpfun", "pump.fun"]:
+                            token_info["is_pumpfun"] = True
+    except asyncio.TimeoutError:
+        logger.warning(f"DexScreener timeout for {token_address}")
+    except Exception as e:
+        logger.error(f"DexScreener error for {token_address}: {e}")
+    return token_info
+
+# ---------- Admin notification ----------
+async def notify_admin(context, message):
+    for chat_id in ADMIN_CHAT_IDS:
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=message, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Failed to send admin notification to {chat_id}: {e}")
+
+# ---------- Payment verification ----------
+async def verify_transaction(tx_hash: str, chain: str, expected_amount: float, recipient_address: str):
+    if SIMULATION_MODE:
+        logger.info(f"SIMULATION: Accepting TX {tx_hash}")
+        return True, "✅ Payment verified (simulation mode).", 1
+
+    try:
+        if chain == "SOL":
+            url = "https://api.mainnet-beta.solana.com"
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTransaction",
+                "params": [tx_hash, {"encoding": "json", "maxSupportedTransactionVersion": 0}]
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if "result" in data and data["result"]:
+                            return True, f"✅ Transaction {tx_hash} found on Solana.", 1
+                        else:
+                            return False, "❌ Transaction not found on Solana.", 0
+                    else:
+                        return False, "❌ Unable to verify on Solana (RPC error).", 0
+        elif chain in ("ETH", "BASE", "BSC"):
+            if chain == "ETH":
+                api_url = f"https://api.etherscan.io/api?module=transaction&action=gettxreceiptstatus&txhash={tx_hash}&apikey={ETHERSCAN_API_KEY}"
+            elif chain == "BSC":
+                api_url = f"https://api.bscscan.com/api?module=transaction&action=gettxreceiptstatus&txhash={tx_hash}&apikey={BSCSCAN_API_KEY}"
+            else:
+                api_url = f"https://api.etherscan.io/api?module=transaction&action=gettxreceiptstatus&txhash={tx_hash}&apikey={ETHERSCAN_API_KEY}"
+            async with aiohttp.ClientSession() as session:
+                async with session.get(api_url) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get("status") == "1" and data.get("result", {}).get("status") == "1":
+                            return True, f"✅ Transaction {tx_hash} confirmed on {chain}.", 1
+                        else:
+                            return False, f"❌ Transaction {tx_hash} not found or not confirmed on {chain}.", 0
+                    else:
+                        return False, "❌ Block explorer API error.", 0
+        else:
+            return False, f"❌ Unsupported chain for verification: {chain}", 0
+    except Exception as e:
+        logger.error(f"Verification error: {e}")
+        return False, f"❌ Verification error: {str(e)}", 0
+
+async def get_sol_price_usd():
+    try:
+        async with aiohttp.ClientSession() as session:
+            url = "https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd"
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return data.get("solana", {}).get("usd", 0)
+                else:
+                    logger.error(f"CoinGecko error: {resp.status}")
+                    return 0
+    except Exception as e:
+        logger.error(f"CoinGecko exception: {e}")
+        return 0
+
+# ---------- CONVERSATION HANDLERS ----------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user = update.effective_user
+    context.user_data["user_id"] = user.id
+    context.user_data["username"] = user.username or "No username"
+    await notify_admin(
+        context,
+        f"🟢 <b>New User Started</b>\n"
+        f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{user.id}</code>)"
+    )
+    return await show_welcome_message(update, context)
+
+async def select_service(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    if "welcome_message_id" in context.user_data:
+        try:
+            await context.bot.delete_message(
+                chat_id=query.message.chat_id,
+                message_id=context.user_data["welcome_message_id"]
+            )
+        except Exception as e:
+            logger.error(f"Failed to delete welcome message: {e}")
+        del context.user_data["welcome_message_id"]
+
+    service = query.data
+    context.user_data["service"] = service
+    service_label = "MAIN Trending" if service == "MAIN" else "COMMUNITY Trending" if service == "COMMUNITY" else "RAID Trending"
+    await notify_admin(
+        context,
+        f"📌 <b>Service Selected</b>\n"
+        f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{context.user_data['user_id']}</code>)\n"
+        f"🛠 <b>Service:</b> {service_label}"
+    )
+
+    if service == "MAIN":
+        keyboard = [
+            [InlineKeyboardButton("🟪 Solana", callback_data="SOL"),
+             InlineKeyboardButton("🟨 BSC", callback_data="BSC")],
+            [InlineKeyboardButton("⬜️ Ethereum", callback_data="ETH"),
+             InlineKeyboardButton("🟦 Base", callback_data="BASE")],
+            [InlineKeyboardButton("🪶 Robinhood", callback_data="ROBINHOOD")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="BACK_TO_MAIN_MENU")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        caption = """<b><tg-emoji emoji-id="6125110486401815419">👉</tg-emoji> Choose from following options:</b>
+
+<b><tg-emoji emoji-id="6208367010095567285">🪙</tg-emoji> Solana Trending:</b> <i>All tokens on Solana, all dex. Also tokens on Pumpfun, Bonk, Possumlabs which are still on the bonding curve.</i>
+
+<b><tg-emoji emoji-id="6208603336376063086">💎</tg-emoji> Ethereum Trending:</b> <i>All tokens on ETH, all dex.</i>
+
+<b><tg-emoji emoji-id="6206330117560472566">🟡</tg-emoji> BSC Trending:</b> <i>All tokens on Binance Smart Chain, all dex. Also token on Fourmeme which are still on the bonding curve.</i>
+
+<b><tg-emoji emoji-id="6206330117560472566">🔵</tg-emoji> Base Trending:</b> <i>All tokens on Base chain, all dex.</i>
+
+<b><tg-emoji emoji-id="6237918399431712529">🔴</tg-emoji> Robinhood Trending:</b> <i>Same as Ethereum Trending.</i>"""
+        await context.bot.send_photo(
+            chat_id=query.message.chat_id,
+            photo=MAIN_CHOOSE_IMAGE_ID,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup
+        )
+        return SELECTING_CHAIN
+
+    elif service == "COMMUNITY":
+        try:
+            await query.message.delete()
+        except:
+            pass
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=(
+                "⚡️Welcome to Skeleton Community Trending Vote Boosting Service.\n"
+                "Using this tool you can order extra 24hours long valid boosted votes to rank better on the community trending list.\n"
+                "More info <a href='https://t.me/skeletonpromotion/129'>HERE</a>\n\n"
+                "Send the token CA you want to boost:"
+            ),
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+        return COMMUNITY_ENTER_TOKEN
+
+    elif service == "RAID":
+        keyboard = [
+            [InlineKeyboardButton("🔹 100 Points (24h) - 1 SOL", callback_data="RAID_100")],
+            [InlineKeyboardButton("🔹 300 Points (24h) - 2 SOL", callback_data="RAID_300")],
+            [InlineKeyboardButton("🔹 500 Points (24h) - 3 SOL", callback_data="RAID_500")],
+            [InlineKeyboardButton("🔹 1000 Points (24h) - 4 SOL", callback_data="RAID_1000")],
+            [InlineKeyboardButton("🔹 2000 Points (24h) - 5 SOL", callback_data="RAID_2000")],
+            [InlineKeyboardButton("◀️ Back", callback_data="BACK_TO_MAIN_MENU")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        caption = (
+            "⚡️Welcome to Skeleton Raid Leaderboard Points Boost Service!\n"
+            "Using this Fasttrack tool you can order extra points to rank better and enter the Raid Leaderboard.\n\n"
+            "↗️Perks:\n"
+            "✅Extra exposure for 24 hours on the leaderboard.\n"
+            "✅Detailed Boost enter popup on @skeletontrend @multichaintrending @skeletonlounge, on Skeleton Discord and on x.com/raidleaderboard\n\n"
+            "🏆Live Raid Leaderboard Standing:\n\n"
+            "⚙️ Choose an option:"
+        )
+        await context.bot.send_photo(
+            chat_id=query.message.chat_id,
+            photo=RAID_IMAGE_ID,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup
+        )
+        return RAID_SELECT_PACKAGE
+
+async def select_chain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "BACK_TO_MAIN_MENU":
+        await query.message.delete()
+        return await show_welcome_message(update, context, query.message.chat_id)
+
+    chain = query.data
+    if chain == "ROBINHOOD":
+        display_chain = "Robinhood"
+        actual_chain = "ETH"
+    else:
+        display_chain = chain
+        actual_chain = chain
+
+    context.user_data["chain"] = actual_chain
+    context.user_data["display_chain"] = display_chain
+    await notify_admin(
+        context,
+        f"🌐 <b>Chain Selected</b>\n"
+        f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{context.user_data['user_id']}</code>)\n"
+        f"🔗 <b>Chain:</b> {display_chain}"
+    )
+
+    pricing = PACKAGE_PRICING.get(actual_chain, PACKAGE_PRICING["ETH"])
+    keyboard = []
+    keyboard.append([
+        InlineKeyboardButton("Booster", callback_data="HEADER_BOOSTER"),
+        InlineKeyboardButton("Skull Extra", callback_data="HEADER_SKULL")
+    ])
+    for hours in ["4", "8", "12", "24"]:
+        booster_info = pricing["BOOSTER"][hours]
+        skull_info = pricing["SKULL"][hours]
+        row = [
+            InlineKeyboardButton(booster_info['label'], callback_data=f"BOOSTER_{hours}_{actual_chain}"),
+            InlineKeyboardButton(skull_info['label'], callback_data=f"SKULL_{hours}_{actual_chain}")
+        ]
+        keyboard.append(row)
+    keyboard.append([InlineKeyboardButton("⬅️ Back", callback_data="BACK_TO_CHAINS")])
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    image_id = PACKAGE_IMAGES.get(actual_chain, PACKAGE_IMAGES["SOL"])
+    caption = """<b>🔹Available Packages.</b>
+
+🔉 <b><u>BOOSTER</u></b>
+• Listing and alert on @skeletontrend
+• Alert on @multichaintrending, pin in @skeletonlounge.
+• Mass DM trending alert by @skeletonscanbot.
+• <b><a href="https://t.me/promodetails/5">Direct Alert in DM</a></b> for direct subscribed users via @skeletonpricebot.
+• Alert on https://x.com/skeletonecosys.
+
+🔉 <b><u>SKULL EXTRA</u></b>
+• All included like in <b><u>BOOSTER</u></b>
++ Trending alerts Mass DM via @skeletontrendingboostbot
++ Customizable 1000 characters long <b><a href="https://t.me/promodetails/7">Full Mass DM Post</a></b> via @skeletonpricebot with links, media. Posting in all Skeleton tg channels.
++ Trending on @wtftrending
+
+➕ <a href="https://t.me/promodetails/13">Free <b>SolidSkull NFT</b></a>for extra perks and discount scaling for all packages and options!!!
+
+<i>For other options visit our full service list here: <a href="https://t.me/skeletonpromotion/2">Skeleton Promo.</a></i>"""
+
+    await query.message.delete()
+    await context.bot.send_photo(
+        chat_id=query.message.chat_id,
+        photo=image_id,
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=reply_markup
+    )
+    return SELECTING_PACKAGE
+
+async def select_package(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "BACK_TO_CHAINS":
+        await query.message.delete()
+        keyboard = [
+            [InlineKeyboardButton("🟪 Solana", callback_data="SOL"),
+             InlineKeyboardButton("🟨 BSC", callback_data="BSC")],
+            [InlineKeyboardButton("⬜️ Ethereum", callback_data="ETH"),
+             InlineKeyboardButton("🟦 Base", callback_data="BASE")],
+            [InlineKeyboardButton("🔶 Robinhood", callback_data="ROBINHOOD")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="BACK_TO_MAIN_MENU")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        caption = """<b><tg-emoji emoji-id="6125110486401815419">👉</tg-emoji> Choose from following options:</b>
+
+<b><tg-emoji emoji-id="6208367010095567285">🪙</tg-emoji> Solana Trending:</b> <i>All tokens on Solana, all dex. Also tokens on Pumpfun, Bonk, Possumlabs which are still on the bonding curve.</i>
+
+<b><tg-emoji emoji-id="6208603336376063086">💎</tg-emoji> Ethereum Trending:</b> <i>All tokens on ETH, all dex.</i>
+
+<b><tg-emoji emoji-id="6206330117560472566">🟡</tg-emoji> BSC Trending:</b> <i>All tokens on Binance Smart Chain, all dex. Also token on Fourmeme which are still on the bonding curve.</i>
+
+<b><tg-emoji emoji-id="6206330117560472566">🔵</tg-emoji> Base Trending:</b> <i>All tokens on Base chain, all dex.</i>
+
+<b><tg-emoji emoji-id="6237918399431712529">🔴</tg-emoji> Robinhood Trending:</b> <i>Same as Ethereum Trending.</i>"""
+        await context.bot.send_photo(
+            chat_id=query.message.chat_id,
+            photo=MAIN_CHOOSE_IMAGE_ID,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup
+        )
+        return SELECTING_CHAIN
+
+    if query.data in ["HEADER_BOOSTER", "HEADER_SKULL"]:
+        await query.answer("Please select a package below", show_alert=True)
+        return SELECTING_PACKAGE
+
+    parts = query.data.split("_")
+    package_type = parts[0]
+    hours = parts[1]
+    chain = parts[2] if len(parts) > 2 else context.user_data.get("chain", "SOL")
+    context.user_data["package_type"] = package_type
+    context.user_data["hours"] = hours
+    context.user_data["chain"] = chain
+    price_info = PACKAGE_PRICING[chain][package_type][hours]
+    context.user_data["price_info"] = price_info
+
+    await notify_admin(
+        context,
+        f"📦 <b>Package Selected</b>\n"
+        f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{context.user_data['user_id']}</code>)\n"
+        f"🔗 <b>Chain:</b> {chain}\n"
+        f"📋 <b>Type:</b> {package_type}\n"
+        f"⏱ <b>Hours:</b> {hours}\n"
+        f"💰 <b>Price:</b> {price_info['price']} {price_info['currency']}"
+    )
+
+    await query.message.delete()
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text=f"✅ You selected {package_type} {hours} Hours Trending.\n🟢 Currently available.\n\nPlease send your token address:",
+        parse_mode="HTML"
+    )
+    return ENTERING_TOKEN_ADDRESS
+
+# -------- Main flow: token & telegram link ----------
+async def receive_token_address(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    token_address = update.message.text
+    context.user_data["token_address"] = token_address
+    token_info = await fetch_token_info(token_address)
+    context.user_data["token_name"] = token_info.get("name", "Unknown")
+    context.user_data["token_symbol"] = token_info.get("symbol", "Unknown")
+    context.user_data["token_chain"] = token_info.get("chain", "Unknown")
+
+    await notify_admin(
+        context,
+        f"🪙 <b>Token CA Submitted</b>\n"
+        f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{context.user_data['user_id']}</code>)\n"
+        f"🔗 <b>Token Address:</b> <code>{token_address}</code>\n"
+        f"📛 <b>Name:</b> {token_info.get('name', 'Unknown')}\n"
+        f"⛓️ <b>Chain:</b> {token_info.get('chain', 'Unknown')}"
+    )
+
+    name = token_info.get('name', 'Unknown')
+    symbol = token_info.get('symbol', 'Unknown')
+    chain = token_info.get('chain', 'Unknown')
+    await update.message.reply_text(
+        f"💀 Token: <code>{token_address}</code>\n"
+        f" {name} [{symbol}]\n"
+        f"Chain: {chain}\n\n"
+        f"Please send the telegram link (⚠️ use https://t.me form):",
+        parse_mode="HTML",
+        disable_web_page_preview=True
+    )
+    return ENTERING_TELEGRAM_LINK
+
+async def receive_telegram_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        telegram_link = update.message.text
+        context.user_data["telegram_link"] = telegram_link
+        await notify_admin(
+            context,
+            f"📱 <b>Telegram Link Submitted</b>\n"
+            f"👤 <b>User:</b> @{context.user_data['username']} (ID: <code>{context.user_data['user_id']}</code>)\n"
+            f"🔗 <b>Link:</b> {telegram_link}"
+        )
+
+        # Initialize optional fields as None (not yet shown)
+        context.user_data["twitter"] = None
+        context.user_data["website"] = None
+        context.user_data["discord"] = None
+        context.user_data["banner"] = None
+
+        # Show first prompt with only Token and Group
+        await show_current_info_and_ask_twitter(update, context)
+        return ENTERING_TWITTER
+
+    except Exception as e:
+        logger.error(f"Error in receive_telegram_link: {e}", exc_info=True)
+        await update.message.reply_text(
+            "❌ An internal error occurred. Please try again later or contact support.",
+            parse_mode="HTML"
+        )
+        context.user_data.clear()
+        return await show_welcome_message(update, context, update.effective_chat.id)
+
+# ---------- Optional info collection (Twitter, Website, Discord, Banner) ----------
+def build_current_info(context):
+    data = context.user_data
+    token = data.get("token_address", "N/A")
+    group = data.get("telegram_link", "N/A")
+    twitter = data.get("twitter")
+    website = data.get("website")
+    discord = data.get("discord")
+    banner = data.get("banner")
+
+    lines = [f"💀 Token: {token}", f"💀 Group: {group}"]
+    if twitter is not None:
+        lines.append(f"💀 Twitter: {twitter if twitter != 'N/A' else 'N/A'}")
+    if website is not None:
+        lines.append(f"💀 Website: {website if website != 'N/A' else 'N/A'}")
+    if discord is not None:
+        lines.append(f"💀 Discord: {discord if discord != 'N/A' else 'N/A'}")
+    if banner is not None:
+        lines.append(f"🖼️ Banner: {banner if banner != 'N/A' else 'N/A'}")
+    return "\n".join(lines)
+
+async def show_current_info_and_ask_twitter(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    info = build_current_info(context)
+    text = (
+        f"{info}\n\n"
+        "⚙️ Add your token Twitter [X] Link. (optional).\n"
+        "Tokens setting X link, also getting posted on the new Skeletonecosys X Trending!\n"
+        "You can send \"skip\" to skip it.\n"
+        "Use full profile link format. Example: https://x.com/skeletonecosys"
+    )
+    keyboard = [[InlineKeyboardButton("Skip", callback_data="SKIP_TWITTER")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+
+async def handle_skip_twitter(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["twitter"] = "N/A"
+    await notify_admin(context, f"⏭️ <b>Twitter skipped</b> by @{context.user_data['username']}")
+    # Pass query.message as reply_to_message so the next prompt is sent in the same chat
+    await show_current_info_and_ask_website(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return ENTERING_WEBSITE
+
+async def receive_twitter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    if text.lower() == "skip":
+        context.user_data["twitter"] = "N/A"
+        await notify_admin(context, f"⏭️ <b>Twitter skipped</b> by @{context.user_data['username']}")
+    else:
+        context.user_data["twitter"] = text
+        await notify_admin(
+            context,
+            f"🐦 <b>Twitter Link Submitted</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"🔗 {text}"
+        )
+    await show_current_info_and_ask_website(update, context)
+    return ENTERING_WEBSITE
+
+async def show_current_info_and_ask_website(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    info = build_current_info(context)
+    text = (
+        f"{info}\n\n"
+        "⚙️ Add your token website link. (optional).\n"
+        "You can send \"skip\" to skip it.\n"
+        "Use full link format. Example: https://skeletonecosys.xyz"
+    )
+    keyboard = [[InlineKeyboardButton("Skip", callback_data="SKIP_WEBSITE")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+
+async def handle_skip_website(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["website"] = "N/A"
+    await notify_admin(context, f"⏭️ <b>Website skipped</b> by @{context.user_data['username']}")
+    await show_current_info_and_ask_discord(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return ENTERING_DISCORD
+
+async def receive_website(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    if text.lower() == "skip":
+        context.user_data["website"] = "N/A"
+        await notify_admin(context, f"⏭️ <b>Website skipped</b> by @{context.user_data['username']}")
+    else:
+        context.user_data["website"] = text
+        await notify_admin(
+            context,
+            f"🌐 <b>Website Link Submitted</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"🔗 {text}"
+        )
+    await show_current_info_and_ask_discord(update, context)
+    return ENTERING_DISCORD
+
+async def show_current_info_and_ask_discord(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    info = build_current_info(context)
+    text = (
+        f"{info}\n\n"
+        "⚙️ Add your token Discord link. (optional).\n"
+        "You can send \"skip\" to skip it.\n"
+        "Use full invite link format. Example: https://discord.gg/skeletonecosys"
+    )
+    keyboard = [[InlineKeyboardButton("Skip", callback_data="SKIP_DISCORD")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+
+async def handle_skip_discord(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["discord"] = "N/A"
+    await notify_admin(context, f"⏭️ <b>Discord skipped</b> by @{context.user_data['username']}")
+    await show_current_info_and_ask_banner(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return ENTERING_BANNER
+
+async def receive_discord(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    if text.lower() == "skip":
+        context.user_data["discord"] = "N/A"
+        await notify_admin(context, f"⏭️ <b>Discord skipped</b> by @{context.user_data['username']}")
+    else:
+        context.user_data["discord"] = text
+        await notify_admin(
+            context,
+            f"💬 <b>Discord Link Submitted</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"🔗 {text}"
+        )
+    await show_current_info_and_ask_banner(update, context)
+    return ENTERING_BANNER
+
+async def show_current_info_and_ask_banner(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    info = build_current_info(context)
+    text = (
+        f"{info}\n\n"
+        "🖼️ Send your banner media (image/video). (optional).\n"
+        "You can send \"skip\" to skip it.\n"
+        "Please upload a Telegram photo or video in your next message."
+    )
+    keyboard = [[InlineKeyboardButton("Skip", callback_data="SKIP_BANNER")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+
+async def handle_skip_banner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["banner"] = "N/A"
+    await notify_admin(context, f"⏭️ <b>Banner skipped</b> by @{context.user_data['username']}")
+    await show_final_summary_and_payment(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return CONFIRMATION
+
+async def receive_banner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.message.photo:
+        file_id = update.message.photo[-1].file_id
+        context.user_data["banner"] = "PHOTO Added"
+        await notify_admin(
+            context,
+            f"🖼️ <b>Banner Photo Uploaded</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"📎 file_id: <code>{file_id}</code>"
+        )
+    elif update.message.video:
+        file_id = update.message.video.file_id
+        context.user_data["banner"] = "VIDEO Added"
+        await notify_admin(
+            context,
+            f"🎬 <b>Banner Video Uploaded</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"📎 file_id: <code>{file_id}</code>"
+        )
+    else:
+        await update.message.reply_text("Please upload a photo or video, or type 'skip' to skip.", parse_mode="HTML")
+        return ENTERING_BANNER
+    await show_final_summary_and_payment(update, context)
+    return CONFIRMATION
+
+async def show_final_summary_and_payment(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    data = context.user_data
+    info = build_current_info(context)
+    price_info = data.get("price_info")
+    chain = data.get("chain", "ETH")
+    payment_address = HARDCODED_PAYMENT_ADDRESSES.get(chain, HARDCODED_PAYMENT_ADDRESSES["ETH"])
+    amount = price_info["price"]
+    currency = price_info["currency"]
+
+    text = (
+        f"{info}\n\n"
+        f"🎯 Payment Address: <code>{payment_address}</code>\n\n"
+        f"Please send {amount} {currency} to this address ({chain}), then tap Payment Done. (within 10mins):"
+    )
+    keyboard = [
+        [InlineKeyboardButton("✅ Payment Done", callback_data="DONE")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    context.user_data["expected_amount"] = float(amount)
+    context.user_data["expected_currency"] = currency
+    context.user_data["recipient_address"] = payment_address
+    context.user_data["payment_chain"] = chain
+
+    await notify_admin(
+        context,
+        f"📋 <b>Order Summary Ready</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"🔗 Token: <code>{data.get('token_address', 'N/A')}</code>\n"
+        f"💰 Amount: {amount} {currency}\n"
+        f"🏦 Address: <code>{payment_address}</code>"
+    )
+
+async def handle_payment_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await notify_admin(
+        context,
+        f"💳 <b>User clicked Payment Done</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"⏳ Waiting for TX ID..."
+    )
+    await query.edit_message_text(
+        "🔍 Please send me the **Transaction Hash (TX ID)** of your payment.\n\n"
+        "Example: `0x1234...` or Solana base58 string.\n\n"
+        "Type `/cancel` to abort.",
+        parse_mode="Markdown"
+    )
+    return WAITING_FOR_TXID
+
+async def handle_back_to_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await show_final_summary_and_payment(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return CONFIRMATION
+
+# -------- Community flow ----------
+async def community_enter_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    token_address = update.message.text.strip()
+    context.user_data["community_token"] = token_address
+    await notify_admin(
+        context,
+        f"🪙 <b>Community Token CA Submitted</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"🔗 <code>{token_address}</code>"
+    )
+    await update.message.reply_text(
+        "⚡️How many votes you need?\n"
+        "<a href='https://t.me/skeletontrend/11145707/11145714'>Here you can check the leaderboard</a>\n"
+        "Answer with a simple number.\n"
+        "• Example: 120",
+        parse_mode="HTML",
+        disable_web_page_preview=True
+    )
+    return COMMUNITY_ENTER_VOTES
+
+async def community_enter_votes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        votes = int(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("Please enter a valid number.", parse_mode="HTML")
+        return COMMUNITY_ENTER_VOTES
+
+    if votes < 50:
+        await update.message.reply_text("⚠️ Minimum custom vote boost is 50 votes.\nPlease enter a number >= 50.", parse_mode="HTML")
+        return COMMUNITY_ENTER_VOTES
+
+    context.user_data["community_votes"] = votes
+    extra = votes - 50
+    extra_cost = (extra // 10) * 1
+    total_usd = 10 + extra_cost
+    sol_price = await get_sol_price_usd()
+    if sol_price == 0:
+        await update.message.reply_text("❌ Unable to fetch SOL price. Please try again later.", parse_mode="HTML")
+        return COMMUNITY_ENTER_VOTES
+    total_sol = round(total_usd / sol_price, 4)
+
+    context.user_data["community_total_sol"] = total_sol
+    context.user_data["community_total_usd"] = total_usd
+
+    payment_address = HARDCODED_PAYMENT_ADDRESSES["SOL"]
+
+    text = (
+        f"✅ You have decided to boost {votes} votes.\n\n"
+        "Calculation:\n"
+        f"• Basic 50 votes package $10\n"
+        f"• Extra {extra} votes: ${extra_cost}\n"
+        f"💰Complete Price: ${total_usd}\n"
+        f"➡️Converted to SOL at current rate: {total_sol} SOL\n\n"
+        f"Please send {total_sol} SOL to following address, than tap \"Payment Done\"\n"
+        f"<code>{payment_address}</code>"
+    )
+    keyboard = [[InlineKeyboardButton("✅ Payment Done", callback_data="COMMUNITY_PAYMENT_DONE")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    context.user_data["recipient_address"] = payment_address
+    context.user_data["expected_amount"] = total_sol
+    context.user_data["expected_currency"] = "SOL"
+    context.user_data["payment_chain"] = "SOL"
+
+    await notify_admin(
+        context,
+        f"🗳️ <b>Community Vote Order</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"📊 Votes: {votes}\n"
+        f"💰 USD: ${total_usd} → {total_sol} SOL"
+    )
+    return COMMUNITY_CONFIRM_PAYMENT
+
+async def community_payment_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await notify_admin(context, f"💳 <b>Community Payment Done</b> by @{context.user_data['username']}")
+    await query.edit_message_text(
+        "🔍 Please send me the **Transaction Hash (TX ID)** of your payment.\n\n"
+        "Example: `0x1234...` or Solana base58 string.\n\n"
+        "Type `/cancel` to abort.",
+        parse_mode="Markdown"
+    )
+    return WAITING_FOR_TXID
+
+# -------- Raid flow ----------
+async def raid_select_package(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "BACK_TO_MAIN_MENU":
+        await query.message.delete()
+        return await show_welcome_message(update, context, query.message.chat_id)
+
+    package_map = {
+        "RAID_100": {"points": 100, "price": 1},
+        "RAID_300": {"points": 300, "price": 2},
+        "RAID_500": {"points": 500, "price": 3},
+        "RAID_1000": {"points": 1000, "price": 4},
+        "RAID_2000": {"points": 2000, "price": 5},
+    }
+    pkg = package_map.get(query.data)
+    if not pkg:
+        await query.answer("Invalid package.")
+        return RAID_SELECT_PACKAGE
+
+    context.user_data["raid_points"] = pkg["points"]
+    context.user_data["raid_price"] = pkg["price"]
+    context.user_data["raid_currency"] = "SOL"
+
+    await notify_admin(
+        context,
+        f"⚡️ <b>Raid Package Selected</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"📊 {pkg['points']} Points – {pkg['price']} SOL"
+    )
+
+    await query.message.delete()
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text=(
+            f"🚀 Ordering Raid Trending Boost (24h).\n"
+            f"Selected package: {pkg['points']} Points (24 Hours) - {pkg['price']} SOL\n\n"
+            "Send the token CA you want to boost:"
+        ),
+        parse_mode="HTML"
+    )
+    return RAID_ENTER_TOKEN
+
+async def raid_enter_token(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    token_address = update.message.text.strip()
+    context.user_data["raid_token"] = token_address
+    token_info = await fetch_token_info(token_address)
+    context.user_data["raid_token_name"] = token_info.get("name", "Unknown")
+    context.user_data["raid_token_chain"] = token_info.get("chain", "Unknown")
+
+    await notify_admin(
+        context,
+        f"🪙 <b>Raid Token CA Submitted</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"🔗 <code>{token_address}</code>\n"
+        f"📛 Name: {token_info.get('name', 'Unknown')}\n"
+        f"⛓️ Chain: {token_info.get('chain', 'Unknown')}"
+    )
+
+    name = token_info.get('name', 'Unknown')
+    symbol = token_info.get('symbol', 'Unknown')
+    chain = token_info.get('chain', 'Unknown')
+    await update.message.reply_text(
+        f"🔗 Please enter your telegram/project link:\n"
+        f"(example: https://t.me/yourgroup)",
+        parse_mode="HTML",
+        disable_web_page_preview=True
+    )
+    return RAID_ENTER_LINK
+
+async def raid_enter_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    link = update.message.text.strip()
+    context.user_data["raid_link"] = link
+    await notify_admin(
+        context,
+        f"📱 <b>Raid Telegram Link Submitted</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"🔗 {link}"
+    )
+
+    keyboard = [[InlineKeyboardButton("Skip X/Twitter", callback_data="RAID_SKIP_X")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text(
+        "𝕏 Please enter your X/Twitter account link:\n"
+        "(example: https://x.com/yourproject)",
+        reply_markup=reply_markup,
+        parse_mode="HTML",
+        disable_web_page_preview=True
+    )
+    return RAID_ENTER_X
+
+async def raid_skip_x(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["raid_x"] = "Not provided"
+    await notify_admin(context, f"⏭️ <b>Raid X/Twitter skipped</b> by @{context.user_data['username']}")
+    # Use query.message to reply
+    await show_raid_final_summary(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return RAID_CONFIRM
+
+async def raid_receive_x(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    if text.lower() == "skip":
+        context.user_data["raid_x"] = "Not provided"
+        await notify_admin(context, f"⏭️ <b>Raid X/Twitter skipped</b> by @{context.user_data['username']}")
+    else:
+        context.user_data["raid_x"] = text
+        await notify_admin(
+            context,
+            f"🐦 <b>Raid X/Twitter Submitted</b>\n"
+            f"👤 @{context.user_data['username']}\n"
+            f"🔗 {text}"
+        )
+    await show_raid_final_summary(update, context)
+    return RAID_CONFIRM
+
+async def show_raid_final_summary(update: Update, context: ContextTypes.DEFAULT_TYPE, reply_to_message=None, message_to_delete=None):
+    if message_to_delete:
+        try:
+            await message_to_delete.delete()
+        except:
+            pass
+    data = context.user_data
+    token = data.get("raid_token", "N/A")
+    name = data.get("raid_token_name", "Unknown")
+    chain = data.get("raid_token_chain", "Unknown")
+    link = data.get("raid_link", "N/A")
+    x = data.get("raid_x", "N/A")
+    points = data.get("raid_points", 0)
+    price = data.get("raid_price", 0)
+
+    payment_address = HARDCODED_PAYMENT_ADDRESSES["SOL"]
+
+    text = (
+        f"🚀 Ordering Raid Trending Boost (24h).\n"
+        f"Selected token: {token}\n"
+        f"      Name: {name}\n"
+        f"      Chain: {chain}\n"
+        f"      Link: {link}\n"
+        f"      X/Twitter: {x}\n"
+        f"      Package: {points} Points (24 Hours) - {price} SOL\n\n"
+        f"🎯 Payment Address: <code>{payment_address}</code>\n\n"
+        f"Please send {price} SOL to this address, then tap Payment Done. (within 10mins):"
+    )
+    keyboard = [
+        [InlineKeyboardButton("✅ Payment Done", callback_data="RAID_PAYMENT_DONE")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if reply_to_message:
+        await context.bot.send_message(chat_id=reply_to_message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+    context.user_data["recipient_address"] = payment_address
+    context.user_data["expected_amount"] = float(price)
+    context.user_data["expected_currency"] = "SOL"
+    context.user_data["payment_chain"] = "SOL"
+
+    await notify_admin(
+        context,
+        f"📋 <b>Raid Order Summary</b>\n"
+        f"👤 @{context.user_data['username']}\n"
+        f"🪙 Token: <code>{token}</code> ({name})\n"
+        f"📊 {points} Points\n"
+        f"💰 {price} SOL\n"
+        f"📱 Link: {link}\n"
+        f"🐦 X: {x}"
+    )
+
+async def raid_payment_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await notify_admin(context, f"💳 <b>Raid Payment Done</b> by @{context.user_data['username']}")
+    await query.edit_message_text(
+        "🔍 Please send me the **Transaction Hash (TX ID)** of your payment.\n\n"
+        "Example: `0x1234...` or Solana base58 string.\n\n"
+        "Type `/cancel` to abort.",
+        parse_mode="Markdown"
+    )
+    return WAITING_FOR_TXID
+
+async def raid_back_to_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await show_raid_final_summary(update, context, reply_to_message=query.message, message_to_delete=query.message)
+    return RAID_CONFIRM
+
+# -------- Generic TX verification ----------
+async def verify_payment_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    tx_hash = update.message.text.strip()
+    user = update.effective_user
+
+    expected_amount = context.user_data.get("expected_amount")
+    expected_currency = context.user_data.get("expected_currency")
+    recipient_address = context.user_data.get("recipient_address")
+    chain = context.user_data.get("payment_chain", "SOL")
+
+    await notify_admin(
+        context,
+        f"🔍 <b>TX ID Submitted for Verification</b>\n"
+        f"👤 <b>User:</b> @{context.user_data.get('username')} (ID: <code>{user.id}</code>)\n"
+        f"🔗 <b>TX Hash:</b> <code>{tx_hash}</code>\n"
+        f"💰 <b>Expected:</b> {expected_amount} {expected_currency}\n"
+        f"🏦 <b>To:</b> <code>{recipient_address}</code>\n"
+        f"⛓️ <b>Chain:</b> {chain}"
+    )
+
+    verifying_msg = await update.message.reply_text("🔍 Verifying transaction on blockchain... Please wait.", parse_mode="HTML")
+    success, message, confirmations = await verify_transaction(
+        tx_hash, chain, expected_amount, recipient_address
+    )
+    await verifying_msg.delete()
+
+    if success:
+        await notify_admin(
+            context,
+            f"✅ <b>Payment VERIFIED Successfully</b>\n"
+            f"👤 @{context.user_data.get('username')} (ID: <code>{user.id}</code>)\n"
+            f"🔗 <code>{tx_hash}</code>\n"
+            f"💰 {expected_amount} {expected_currency}\n"
+            f"✅ Confirmations: {confirmations}\n"
+            f"📦 <b>Order will be processed now.</b>"
+        )
+        await update.message.reply_text(
+            f"🎉 <b>Payment verified successfully!</b>\n\n"
+            f"Your order is now being processed. You will receive a confirmation message shortly.\n"
+            f"Thank you for using Skeleton Ecosystem Promotion Services! 🚀",
+            parse_mode="HTML"
+        )
+        context.user_data.clear()
+        return await show_welcome_message(update, context, update.effective_chat.id)
+    else:
+        await notify_admin(
+            context,
+            f"❌ <b>Payment Verification FAILED</b>\n"
+            f"👤 @{context.user_data.get('username')} (ID: <code>{user.id}</code>)\n"
+            f"🔗 <code>{tx_hash}</code>\n"
+            f"⛔ <b>Reason:</b> {message}"
+        )
+        keyboard = [
+            [InlineKeyboardButton("🔄 Try Again", callback_data="DONE")],
+            [InlineKeyboardButton("❌ Cancel Order", callback_data="CANCEL_ORDER")]
+        ]
+        await update.message.reply_text(
+            f"❌ <b>Payment verification failed</b>\n\n"
+            f"{message}\n\n"
+            f"Please check your transaction hash and try again, or contact support.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return WAITING_FOR_TXID
+
+# -------- Cancel ----------
+async def cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if query:
+        await query.answer()
+        await query.message.delete()
+    else:
+        await update.message.reply_text("Order cancelled.", parse_mode="HTML")
+    await notify_admin(context, f"❌ <b>Order Cancelled</b> by @{context.user_data.get('username', 'Unknown')}")
+    context.user_data.clear()
+    return await show_welcome_message(update, context, update.effective_chat.id)
+
+# ---------- Pricing data ----------
+PACKAGE_PRICING = {
+    "SOL": {
+        "BOOSTER": {"4": {"price": "1", "currency": "SOL", "label": "4H - 1 SOL"}, "8": {"price": "3", "currency": "SOL", "label": "8H - 3 SOL"}, "12": {"price": "4.5", "currency": "SOL", "label": "12H - 4.5 SOL"}, "24": {"price": "6", "currency": "SOL", "label": "24H - 6 SOL"}},
+        "SKULL": {"4": {"price": "4.5", "currency": "SOL", "label": "4H - 4.5 SOL"}, "8": {"price": "6", "currency": "SOL", "label": "8H - 6 SOL"}, "12": {"price": "8", "currency": "SOL", "label": "12H - 8 SOL"}, "24": {"price": "10", "currency": "SOL", "label": "24H - 10 SOL"}}
+    },
+    "BSC": {
+        "BOOSTER": {"4": {"price": "0.4", "currency": "BNB", "label": "4H - 0.4 BNB"}, "8": {"price": "0.6", "currency": "BNB", "label": "8H - 0.6 BNB"}, "12": {"price": "0.8", "currency": "BNB", "label": "12H - 0.8 BNB"}, "24": {"price": "1.2", "currency": "BNB", "label": "24H - 1.2 BNB"}},
+        "SKULL": {"4": {"price": "0.8", "currency": "BNB", "label": "4H - 0.8 BNB"}, "8": {"price": "1", "currency": "BNB", "label": "8H - 1 BNB"}, "12": {"price": "1.3", "currency": "BNB", "label": "12H - 1.3 BNB"}, "24": {"price": "1.5", "currency": "BNB", "label": "24H - 1.5 BNB"}}
+    },
+    "ETH": {
+        "BOOSTER": {"4": {"price": "0.12", "currency": "ETH", "label": "4H - 0.12 ETH"}, "8": {"price": "0.15", "currency": "ETH", "label": "8H - 0.15 ETH"}, "12": {"price": "0.19", "currency": "ETH", "label": "12H - 0.19 ETH"}, "24": {"price": "0.23", "currency": "ETH", "label": "24H - 0.23 ETH"}},
+        "SKULL": {"4": {"price": "0.35", "currency": "ETH", "label": "4H - 0.35 ETH"}, "8": {"price": "0.45", "currency": "ETH", "label": "8H - 0.45 ETH"}, "12": {"price": "0.55", "currency": "ETH", "label": "12H - 0.55 ETH"}, "24": {"price": "0.75", "currency": "ETH", "label": "24H - 0.75 ETH"}}
+    },
+    "BASE": {
+        "BOOSTER": {"4": {"price": "0.12", "currency": "ETH", "label": "4H - 0.12 ETH"}, "8": {"price": "0.15", "currency": "ETH", "label": "8H - 0.15 ETH"}, "12": {"price": "0.19", "currency": "ETH", "label": "12H - 0.19 ETH"}, "24": {"price": "0.23", "currency": "ETH", "label": "24H - 0.23 ETH"}},
+        "SKULL": {"4": {"price": "0.35", "currency": "ETH", "label": "4H - 0.35 ETH"}, "8": {"price": "0.45", "currency": "ETH", "label": "8H - 0.45 ETH"}, "12": {"price": "0.55", "currency": "ETH", "label": "12H - 0.55 ETH"}, "24": {"price": "0.75", "currency": "ETH", "label": "24H - 0.75 ETH"}}
+    }
+}
+
+# ---------- Main ----------
+def main() -> None:
+    import asyncio
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(select_service, pattern='^(MAIN|COMMUNITY|RAID)$')
+        ],
+        states={
+            SELECTING_SERVICE: [CallbackQueryHandler(select_service, pattern="^(MAIN|COMMUNITY|RAID)$")],
+            SELECTING_CHAIN: [CallbackQueryHandler(select_chain, pattern="^(SOL|BSC|ETH|BASE|ROBINHOOD|BACK_TO_MAIN_MENU)$")],
+            SELECTING_PACKAGE: [CallbackQueryHandler(select_package, pattern="^(BOOSTER_.*|SKULL_.*|HEADER_.*|BACK_TO_CHAINS)$")],
+            ENTERING_TOKEN_ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_token_address)],
+            ENTERING_TELEGRAM_LINK: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_telegram_link)],
+            ENTERING_TWITTER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_twitter),
+                CallbackQueryHandler(handle_skip_twitter, pattern="^SKIP_TWITTER$")
+            ],
+            ENTERING_WEBSITE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_website),
+                CallbackQueryHandler(handle_skip_website, pattern="^SKIP_WEBSITE$")
+            ],
+            ENTERING_DISCORD: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_discord),
+                CallbackQueryHandler(handle_skip_discord, pattern="^SKIP_DISCORD$")
+            ],
+            ENTERING_BANNER: [
+                MessageHandler(filters.PHOTO | filters.VIDEO, receive_banner),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_banner),
+                CallbackQueryHandler(handle_skip_banner, pattern="^SKIP_BANNER$")
+            ],
+            CONFIRMATION: [
+                CallbackQueryHandler(handle_payment_done, pattern="^DONE$"),
+                CallbackQueryHandler(handle_back_to_payment, pattern="^BACK_TO_PAYMENT_METHOD$")
+            ],
+            COMMUNITY_ENTER_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, community_enter_token)],
+            COMMUNITY_ENTER_VOTES: [MessageHandler(filters.TEXT & ~filters.COMMAND, community_enter_votes)],
+            COMMUNITY_CONFIRM_PAYMENT: [CallbackQueryHandler(community_payment_done, pattern="^COMMUNITY_PAYMENT_DONE$")],
+            RAID_SELECT_PACKAGE: [CallbackQueryHandler(raid_select_package, pattern="^(RAID_100|RAID_300|RAID_500|RAID_1000|RAID_2000|BACK_TO_MAIN_MENU)$")],
+            RAID_ENTER_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, raid_enter_token)],
+            RAID_ENTER_LINK: [MessageHandler(filters.TEXT & ~filters.COMMAND, raid_enter_link)],
+            RAID_ENTER_X: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, raid_receive_x),
+                CallbackQueryHandler(raid_skip_x, pattern="^RAID_SKIP_X$")
+            ],
+            RAID_CONFIRM: [
+                CallbackQueryHandler(raid_payment_done, pattern="^RAID_PAYMENT_DONE$"),
+                CallbackQueryHandler(raid_back_to_payment, pattern="^BACK_TO_RAID_PAYMENT$")
+            ],
+            WAITING_FOR_TXID: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, verify_payment_transaction),
+                CallbackQueryHandler(handle_payment_done, pattern="^DONE$"),
+                CallbackQueryHandler(cancel_order, pattern="^CANCEL_ORDER$")
+            ],
+        },
+        fallbacks=[CommandHandler('start', start), CommandHandler('cancel', cancel_order)],
+        allow_reentry=True
+    )
+    application.add_handler(conv_handler)
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
